@@ -61,13 +61,13 @@ def _to_int(value: Optional[str]) -> Optional[int]:
 # --- Scraper Functions ---
 
 
-def create_scraper_session() -> requests.Session:
+def create_scraper_session(impersonate: str = "chrome120") -> requests.Session:
     """
     Initializes a session that impersonates a modern Chrome browser to bypass WAF.
     Routes traffic through a PROXY if provided in the environment.
     """
     # ADDED: verify=False to bypass SSL errors caused by the proxy's self-signed cert
-    session = requests.Session(impersonate="chrome120", verify=False)
+    session = requests.Session(impersonate=impersonate, verify=False)
     session.headers.update(HEADERS)
 
     # --- PROXY INJECTION ---
@@ -86,6 +86,21 @@ def create_scraper_session() -> requests.Session:
         print(f"Warning: Failed to fetch initial page: {e}")
 
     return session
+
+
+def create_working_session():
+    """Cloudflare rotates which browser fingerprint it serves, so try them in order and
+    keep the first session that actually answers the ticker list. A rotation then costs
+    one extra request instead of a failed month."""
+    for impersonate in ("chrome120", "firefox133", "tor145"):
+        session = create_scraper_session(impersonate)
+        tickers = get_all_tickers(session)
+        if tickers:
+            print(f"Session accepted with fingerprint {impersonate}")
+            return session, tickers
+        print(f"Fingerprint {impersonate} did not get the ticker list, trying the next one")
+        session.close()
+    raise SystemExit("sustainability.idx.co.id blocked every fingerprint")
 
 
 def get_all_tickers(session: requests.Session) -> Optional[List[Dict]]:
@@ -203,9 +218,8 @@ if __name__ == "__main__":
         print(f"Error connecting to Supabase: {e}")
         exit(1)
 
-    session = create_scraper_session()
+    session, tickers = create_working_session()
 
-    tickers = get_all_tickers(session)
     if tickers:
         records_to_upsert = []
         for ticker_info in tickers:
