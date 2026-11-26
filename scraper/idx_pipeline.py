@@ -61,22 +61,20 @@ def _to_int(value: Optional[str]) -> Optional[int]:
 # --- Scraper Functions ---
 
 
-def create_scraper_session(impersonate: str = "chrome120") -> requests.Session:
+def create_scraper_session(impersonate: str = "firefox133", proxies=None) -> requests.Session:
     """
-    Initializes a session that impersonates a modern Chrome browser to bypass WAF.
-    Routes traffic through a PROXY if provided in the environment.
+    Initializes a session that impersonates a browser to bypass WAF.
+    `proxies` is the route this attempt uses; None means a direct connection.
     """
     # ADDED: verify=False to bypass SSL errors caused by the proxy's self-signed cert
     session = requests.Session(impersonate=impersonate, verify=False)
     session.headers.update(HEADERS)
 
-    # --- PROXY INJECTION ---
-    if PROXY:
-        print("Proxy secret detected. Configuring session to use proxy...")
-        proxies = {"http": PROXY, "https": PROXY}
+    if proxies:
+        print("Routing this attempt through the proxy...")
         session.proxies.update(proxies)
     else:
-        print("No PROXY variable found. Proceeding with default runner IP...")
+        print("Routing this attempt directly from the runner IP...")
 
     try:
         print("Initializing session and fetching initial cookies from homepage...")
@@ -89,18 +87,23 @@ def create_scraper_session(impersonate: str = "chrome120") -> requests.Session:
 
 
 def create_working_session():
-    """Cloudflare rotates which browser fingerprint it serves, so try them in order and
-    keep the first session that actually answers the ticker list. A rotation then costs
-    one extra request instead of a failed month."""
-    for impersonate in ("chrome120", "firefox133", "tor145"):
-        session = create_scraper_session(impersonate)
-        tickers = get_all_tickers(session)
-        if tickers:
-            print(f"Session accepted with fingerprint {impersonate}")
-            return session, tickers
-        print(f"Fingerprint {impersonate} did not get the ticker list, trying the next one")
-        session.close()
-    raise SystemExit("sustainability.idx.co.id blocked every fingerprint")
+    """Same shape as idx_fetch.py in the other IDX repos: proxy route first, then a direct
+    connection, across every browser fingerprint, in rounds. Cloudflare rotates which
+    fingerprint it serves, so a rotation costs one extra request instead of a failed month."""
+    routes = [{"http": PROXY, "https": PROXY}, None] if PROXY else [None]
+    for round_no in (1, 2):
+        for impersonate in ("firefox133", "tor145", "safari17_0", "safari17_2_ios"):
+            for proxies in routes:
+                where = "proxy" if proxies else "direct"
+                session = create_scraper_session(impersonate, proxies)
+                tickers = get_all_tickers(session)
+                if tickers:
+                    print(f"Session accepted with fingerprint {impersonate} ({where})")
+                    return session, tickers
+                print(f"{impersonate} ({where}) round {round_no} got no ticker list, next route")
+                session.close()
+        time.sleep(5 * round_no)
+    raise SystemExit("sustainability.idx.co.id blocked every fingerprint and route")
 
 
 def get_all_tickers(session: requests.Session) -> Optional[List[Dict]]:
