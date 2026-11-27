@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 from datetime import datetime, timezone
 
 # We use curl_cffi instead of cloudscraper for advanced Cloudflare/WAF bypass.
-from curl_cffi import requests
+from idx_fetch import IdxBlocked, IdxNotFound, idx_get
 from dotenv import load_dotenv
 from supabase import create_client, Client
 
@@ -19,14 +19,28 @@ TICKER_LIST_URL = f"{BASE_URL}/esg-score-title"
 ESG_SCORE_URL_TEMPLATE = f"{BASE_URL}/esg-scores/{{ticker}}?lang=en"
 MIN_DELAY = 1.5
 MAX_DELAY = 4.0
+# A run of blocked tickers means the route is gone; stop instead of burning the job timeout
+MAX_CONSECUTIVE_BLOCKS = 5
 
 # Environment Variables (Including GitHub Secrets)
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 PROXY = os.getenv("PROXY")  # Load the PROXY secret
+
+
+def _proxies() -> dict | None:
+    """The proxy the pipeline has always used; None keeps the direct runner route."""
+    return {"http": PROXY, "https": PROXY} if PROXY else None
 TABLE_NAME = "idx_esg_score"
 
 HEADERS = {
+    # Browser UA: the plain-requests rung in idx_fetch needs one, the impersonated client
+    # strips it and lets curl_cffi set its own.
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/119.0.0.0 Safari/537.36"
+    ),
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
     "Referer": "https://sustainability.idx.co.id/",
@@ -61,115 +75,74 @@ def _to_int(value: Optional[str]) -> Optional[int]:
 # --- Scraper Functions ---
 
 
-def create_scraper_session(impersonate: str = "firefox133", proxies=None) -> requests.Session:
-    """
-    Initializes a session that impersonates a browser to bypass WAF.
-    `proxies` is the route this attempt uses; None means a direct connection.
-    """
-    # ADDED: verify=False to bypass SSL errors caused by the proxy's self-signed cert
-    session = requests.Session(impersonate=impersonate, verify=False)
-    session.headers.update(HEADERS)
-
-    if proxies:
-        print("Routing this attempt through the proxy...")
-        session.proxies.update(proxies)
-    else:
-        print("Routing this attempt directly from the runner IP...")
-
+def get_all_tickers() -> Optional[List[Dict]]:
+    """Ticker list through the shared IDX ladder (proxy first, then direct)."""
+    print("Fetching the list of all company tickers...")
     try:
-        print("Initializing session and fetching initial cookies from homepage...")
-        session.get("https://sustainability.idx.co.id/", timeout=30)
-        time.sleep(random.uniform(1.0, 2.0))
-    except Exception as e:
-        print(f"Warning: Failed to fetch initial page: {e}")
+        body = idx_get(TICKER_LIST_URL, kind="json", proxies=_proxies(), headers=HEADERS,
+                       timeout=(10, 30), rounds=1)
+    except (IdxBlocked, IdxNotFound) as error:
+        raise SystemExit(
+            f"sustainability.idx.co.id blocked every route: {str(error)[:300]}"
+        ) from error
 
-    return session
-
-
-def create_working_session():
-    """Same shape as idx_fetch.py in the other IDX repos: proxy route first, then a direct
-    connection, across every browser fingerprint, in rounds. Cloudflare rotates which
-    fingerprint it serves, so a rotation costs one extra request instead of a failed month."""
-    routes = [{"http": PROXY, "https": PROXY}, None] if PROXY else [None]
-    for round_no in (1, 2):
-        for impersonate in ("firefox133", "tor145", "safari17_0", "safari17_2_ios"):
-            for proxies in routes:
-                where = "proxy" if proxies else "direct"
-                session = create_scraper_session(impersonate, proxies)
-                tickers = get_all_tickers(session)
-                if tickers:
-                    print(f"Session accepted with fingerprint {impersonate} ({where})")
-                    return session, tickers
-                print(f"{impersonate} ({where}) round {round_no} got no ticker list, next route")
-                session.close()
-        time.sleep(5 * round_no)
-    raise SystemExit("sustainability.idx.co.id blocked every fingerprint and route")
-
-
-def get_all_tickers(session: requests.Session) -> Optional[List[Dict]]:
-    try:
-        print("Fetching the list of all company tickers...")
-        response = session.get(TICKER_LIST_URL, timeout=30)
-
-        if response.status_code == 403:
-            print(
-                "Error: 403 Forbidden. The WAF is still blocking the request. The Proxy might be flagged or improperly formatted."
-            )
-            return None
-        elif response.status_code != 200:
-            print(f"Error fetching ticker list: HTTP {response.status_code}")
-            return None
-
-        data = response.json()
-        if data.get("status") == "success" and "data" in data:
-            print(f"Successfully fetched {len(data['data'])} tickers.")
-            return data["data"]
-        else:
-            print("Error: Could not find 'data' in the ticker list API response.")
-            return None
-
-    except Exception as e:
-        print(f"Exception fetching ticker list: {e}")
-        return None
-
-
-def get_esg_data_for_ticker(
-    session: requests.Session, ticker_code: str
-) -> Optional[Dict]:
-    url = ESG_SCORE_URL_TEMPLATE.format(ticker=ticker_code)
-    try:
-        delay = random.uniform(MIN_DELAY, MAX_DELAY)
-        print(
-            f"Waiting for {delay:.2f} seconds before fetching data for {ticker_code}..."
-        )
-        time.sleep(delay)
-
-        response = session.get(url, timeout=30)
-
-        if response.status_code == 404:
-            print(f"Warning: ESG data not found for ticker {ticker_code} (404 Error).")
-            return None
-        elif response.status_code != 200:
-            print(
-                f"Error fetching ESG data for {ticker_code}: HTTP {response.status_code}"
-            )
-            return None
-
-        data = response.json()
-        if data.get("status") == "success" and "data" in data:
-            print(f"Successfully fetched ESG data for {ticker_code}.")
-            return data["data"]
-        else:
-            print(
-                f"Warning: No data found for ticker {ticker_code} in the API response."
-            )
-            return None
-
-    except Exception as e:
-        print(f"Error fetching ESG data for {ticker_code}: {e}")
-
+    data = json.loads(body)
+    if data.get("status") == "success" and "data" in data:
+        print(f"Successfully fetched {len(data['data'])} tickers.")
+        return data["data"]
+    print("Error: Could not find 'data' in the ticker list API response.")
     return None
 
+def get_esg_data_for_ticker(ticker_code: str) -> Optional[Dict]:
+    url = ESG_SCORE_URL_TEMPLATE.format(ticker=ticker_code)
+    delay = random.uniform(MIN_DELAY, MAX_DELAY)
+    print(f"Waiting for {delay:.2f} seconds before fetching data for {ticker_code}...")
+    time.sleep(delay)
+
+    try:
+        body = idx_get(url, kind="json", proxies=_proxies(), headers=HEADERS,
+                       timeout=(10, 30), raise_on_404=True)
+    except IdxNotFound:
+        print(f"Warning: ESG data not found for ticker {ticker_code} (404 Error).")
+        return None
+
+    data = json.loads(body)
+    if data.get("status") == "success" and "data" in data:
+        print(f"Successfully fetched ESG data for {ticker_code}.")
+        return data["data"]
+    print(f"Warning: No data found for ticker {ticker_code} in the API response.")
+    return None
+
+def fetch_all(tickers: List[Dict]) -> List[Dict]:
+    """Walk every ticker, but stop the run when the ladder starts failing in a row.
+
+    A single blocked ticker can be transient, so it is skipped; five in a row means the
+    proxy/fingerprint route is gone and continuing would only burn the job timeout.
+    """
+    records: List[Dict] = []
+    consecutive_blocks = 0
+    for ticker_info in tickers:
+        ticker_code = ticker_info.get("ticker_code")
+        if not ticker_code:
+            continue
+        try:
+            esg_data = get_esg_data_for_ticker(ticker_code)
+        except IdxBlocked as error:
+            consecutive_blocks += 1
+            print(f"Blocked on {ticker_code} ({consecutive_blocks}/{MAX_CONSECUTIVE_BLOCKS} in a row)")
+            if consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS:
+                raise SystemExit(
+                    f"sustainability.idx.co.id blocked {consecutive_blocks} tickers in a row; "
+                    f"aborting instead of grinding: {str(error)[:200]}"
+                ) from error
+            continue
+        consecutive_blocks = 0
+        if esg_data:
+            esg_data["ticker_code"] = ticker_code
+            transformed_record = transform_data(esg_data)
+            if transformed_record:
+                records.append(transformed_record)
+    return records
 
 def transform_data(api_data: Dict) -> Optional[Dict]:
     sustainalytics_data = api_data.get("sustainalytics")
@@ -221,22 +194,10 @@ if __name__ == "__main__":
         print(f"Error connecting to Supabase: {e}")
         exit(1)
 
-    session, tickers = create_working_session()
+    tickers = get_all_tickers()
 
     if tickers:
-        records_to_upsert = []
-        for ticker_info in tickers:
-            ticker_code = ticker_info.get("ticker_code")
-            if not ticker_code:
-                continue
-
-            esg_data = get_esg_data_for_ticker(session, ticker_code)
-
-            if esg_data:
-                esg_data["ticker_code"] = ticker_code
-                transformed_record = transform_data(esg_data)
-                if transformed_record:
-                    records_to_upsert.append(transformed_record)
+        records_to_upsert = fetch_all(tickers)
 
         if records_to_upsert:
             print(
