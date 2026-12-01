@@ -31,6 +31,11 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           PROXY: ${{ secrets.PROXY }} # <-- Added PROXY secret here
+          # 800 sequential calls at 1.5-4 s pacing took ~an hour; 6 workers at 0.3-0.7 s
+          # finishes in minutes. The script's own defaults stay conservative.
+          ESG_WORKERS: "6"
+          ESG_MIN_DELAY: "0.3"
+          ESG_MAX_DELAY: "0.7"
 
         # Run the specific Python script
         run: python scraper/idx_pipeline.py

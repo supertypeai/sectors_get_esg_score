@@ -1,7 +1,10 @@
+import argparse
 import os
+import threading
 import json
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional
 from datetime import datetime, timezone
 
@@ -14,11 +17,14 @@ from supabase import create_client, Client
 load_dotenv()  # Load variables from .env file
 
 # API Configuration
-BASE_URL = "https://sustainability.idx.co.id/api"
+# ESG_BASE_URL lets a local mock/replay stand in for the live API (default is unchanged)
+BASE_URL = os.getenv("ESG_BASE_URL", "https://sustainability.idx.co.id/api")
 TICKER_LIST_URL = f"{BASE_URL}/esg-score-title"
 ESG_SCORE_URL_TEMPLATE = f"{BASE_URL}/esg-scores/{{ticker}}?lang=en"
-MIN_DELAY = 1.5
-MAX_DELAY = 4.0
+# Pacing between ticker calls. Tunable so a run can trade politeness for wall-clock time.
+MIN_DELAY = float(os.getenv("ESG_MIN_DELAY", "1.5"))
+MAX_DELAY = float(os.getenv("ESG_MAX_DELAY", "4.0"))
+WORKERS = int(os.getenv("ESG_WORKERS", "1"))
 # A run of blocked tickers means the route is gone; stop instead of burning the job timeout
 MAX_CONSECUTIVE_BLOCKS = 5
 
@@ -113,35 +119,61 @@ def get_esg_data_for_ticker(ticker_code: str) -> Optional[Dict]:
     print(f"Warning: No data found for ticker {ticker_code} in the API response.")
     return None
 
-def fetch_all(tickers: List[Dict]) -> List[Dict]:
+def fetch_all(tickers: List[Dict], workers: int = 1) -> List[Dict]:
     """Walk every ticker, but stop the run when the ladder starts failing in a row.
 
-    A single blocked ticker can be transient, so it is skipped; five in a row means the
-    proxy/fingerprint route is gone and continuing would only burn the job timeout.
+    A single blocked ticker can be transient, so it is skipped; MAX_CONSECUTIVE_BLOCKS in a
+    row means the proxy/fingerprint route is gone and continuing would only burn the job
+    timeout. `workers` > 1 runs the per-ticker calls concurrently (each call builds its own
+    session in idx_fetch, so there is no shared mutable state there).
     """
     records: List[Dict] = []
-    consecutive_blocks = 0
-    for ticker_info in tickers:
-        ticker_code = ticker_info.get("ticker_code")
-        if not ticker_code:
-            continue
+    blocks = {"run": 0, "total": 0}
+    lock = threading.Lock()
+    aborted = threading.Event()
+
+    def work(ticker_code: str) -> Optional[Dict]:
+        if aborted.is_set():
+            return None
         try:
             esg_data = get_esg_data_for_ticker(ticker_code)
         except IdxBlocked as error:
-            consecutive_blocks += 1
-            print(f"Blocked on {ticker_code} ({consecutive_blocks}/{MAX_CONSECUTIVE_BLOCKS} in a row)")
-            if consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS:
+            with lock:
+                blocks["run"] += 1
+                blocks["total"] += 1
+                streak = blocks["run"]
+                print(f"Blocked on {ticker_code} ({streak}/{MAX_CONSECUTIVE_BLOCKS} in a row)")
+                if streak >= MAX_CONSECUTIVE_BLOCKS:
+                    aborted.set()
+            if streak >= MAX_CONSECUTIVE_BLOCKS:
                 raise SystemExit(
-                    f"sustainability.idx.co.id blocked {consecutive_blocks} tickers in a row; "
+                    f"sustainability.idx.co.id blocked {streak} tickers in a row; "
                     f"aborting instead of grinding: {str(error)[:200]}"
-                ) from error
-            continue
-        consecutive_blocks = 0
-        if esg_data:
-            esg_data["ticker_code"] = ticker_code
-            transformed_record = transform_data(esg_data)
-            if transformed_record:
-                records.append(transformed_record)
+                )
+            return None
+        with lock:
+            blocks["run"] = 0
+        if not esg_data:
+            return None
+        esg_data["ticker_code"] = ticker_code
+        return transform_data(esg_data)
+
+    codes = [t.get("ticker_code") for t in tickers if t.get("ticker_code")]
+    if workers <= 1:
+        for code in codes:
+            record = work(code)
+            if record:
+                records.append(record)
+        return records
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(work, code) for code in codes]
+        for future in as_completed(futures):
+            record = future.result()
+            if record:
+                records.append(record)
+    print(f"fetched {len(records)} record(s) from {len(codes)} ticker(s) with {workers} worker(s), "
+          f"{blocks['total']} block(s)")
     return records
 
 def transform_data(api_data: Dict) -> Optional[Dict]:
@@ -181,23 +213,46 @@ def transform_data(api_data: Dict) -> Optional[Dict]:
 if __name__ == "__main__":
     print("Starting ESG data pipeline for IDX.")
 
+    parser = argparse.ArgumentParser(description="IDX ESG score pipeline")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="fetch and print what would be written; touch nothing")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="only the first N tickers (0 = all), handy for a smoke run")
+    parser.add_argument("--workers", type=int, default=WORKERS,
+                        help="concurrent ticker workers (default ESG_WORKERS or 1)")
+    args = parser.parse_args()
+
     if not SUPABASE_URL or not SUPABASE_KEY:
         print(
             "Error: SUPABASE_URL and SUPABASE_KEY must be set in the environment variables."
         )
         exit(1)
 
-    try:
-        supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-        print("Successfully connected to Supabase.")
-    except Exception as e:
-        print(f"Error connecting to Supabase: {e}")
-        exit(1)
+    supabase: Optional[Client] = None
+    if args.dry_run:
+        print("Dry run: Supabase writes disabled.")
+    else:
+        try:
+            supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
+            print("Successfully connected to Supabase.")
+        except Exception as e:
+            print(f"Error connecting to Supabase: {e}")
+            exit(1)
 
     tickers = get_all_tickers()
+    if tickers and args.limit:
+        print(f"Limiting to the first {args.limit} of {len(tickers)} tickers.")
+        tickers = tickers[: args.limit]
 
     if tickers:
-        records_to_upsert = fetch_all(tickers)
+        records_to_upsert = fetch_all(tickers, workers=args.workers)
+
+        if args.dry_run:
+            print(f"\nDry run: {len(records_to_upsert)} record(s) would be upserted.")
+            for record in records_to_upsert[:5]:
+                print("   ", json.dumps(record, ensure_ascii=False)[:160])
+            print("Dry run finished; nothing written.")
+            raise SystemExit(0)
 
         if records_to_upsert:
             print(
